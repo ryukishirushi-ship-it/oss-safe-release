@@ -1,0 +1,300 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+VERSION="0.1.0"
+
+usage() {
+  cat <<'EOF'
+oss-safe-release v0.1.0 — Pre-release privacy & security gate for AI-assisted OSS publishing
+
+Usage:
+  oss-safe-release audit [target_dir] [--report <file.md>] [--strict]
+  oss-safe-release check-binary <file...>
+  oss-safe-release check-media [target_dir]
+  oss-safe-release checklist [target_dir] [--output <file.md>]
+  oss-safe-release --version | --help
+
+Integrates with Gitleaks and TruffleHog when installed, and adds privacy checks
+that secret scanners miss: personal home paths, Tailscale IPs, symlinks,
+forbidden artifacts, binary strings, image/video metadata, license, and git noreply email.
+EOF
+}
+
+cmd="${1:-}"
+if [[ -z "$cmd" || "$cmd" == "--help" || "$cmd" == "-h" ]]; then
+  usage
+  exit 0
+fi
+if [[ "$cmd" == "--version" ]]; then
+  echo "oss-safe-release $VERSION"
+  exit 0
+fi
+shift
+
+run_binary_check() {
+  local fail=0
+  if (( $# == 0 )); then
+    echo "Usage: oss-safe-release check-binary <file...>" >&2
+    exit 2
+  fi
+  for bin in "$@"; do
+    if [[ ! -f "$bin" ]]; then
+      echo "FAIL: File not found: $bin"
+      fail=1
+      continue
+    fi
+    if strings "$bin" | grep -iE '/Users/[A-Za-z0-9._-]+/|/home/[A-Za-z0-9._-]+/|@gmail\.com|@icloud\.com|\b100\.(6[4-9]|[7-9][0-9]|1[0-1][0-9]|12[0-7])\.[0-9]{1,3}\.[0-9]{1,3}\b' >/dev/null 2>&1; then
+      echo "FAIL: Sensitive/personal string pattern detected inside binary: $bin (values redacted)"
+      fail=1
+    else
+      echo "PASS: Binary strings clean: $bin"
+    fi
+  done
+  return "$fail"
+}
+
+run_media_check() {
+  local dir="${1:-.}"
+  if ! command -v python3 >/dev/null 2>&1; then
+    echo "WARN: python3 not found; skipping image metadata check."
+    return 0
+  fi
+  python3 - "$dir" <<'PY'
+import os, sys
+root = sys.argv[1]
+exts = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".tiff"}
+media = []
+for dp, dns, fns in os.walk(root):
+    dns[:] = [d for d in dns if d not in {".git", "node_modules", "build", "dist"}]
+    for fn in fns:
+        if os.path.splitext(fn)[1].lower() in exts:
+            media.append(os.path.join(dp, fn))
+if not media:
+    print("PASS: No image files found.")
+    sys.exit(0)
+try:
+    from PIL import Image
+except Exception:
+    print(f"WARN: Pillow not installed; {len(media)} image(s) not EXIF-inspected.")
+    sys.exit(0)
+fail = 0
+safe_keys = {"duration", "loop", "version", "background", "transparency", "extension", "dpi", "jfif", "jfif_version", "jfif_unit", "jfif_density", "progressive", "compression"}
+for p in sorted(media):
+    im = Image.open(p)
+    exif = im.getexif()
+    extra = [k for k in im.info.keys() if k not in safe_keys]
+    if len(exif) > 0 or extra:
+        print(f"FAIL: Metadata found in {os.path.relpath(p, root)} (exif={len(exif)}, extra_keys={extra})")
+        fail = 1
+    else:
+        print(f"PASS: Clean metadata: {os.path.relpath(p, root)}")
+sys.exit(fail)
+PY
+}
+
+run_audit() {
+  local target="."
+  local report_file=""
+  local strict=0
+  while (( $# > 0 )); do
+    case "$1" in
+      --report) report_file="${2:-}"; shift 2 ;;
+      --strict) strict=1; shift ;;
+      *) target="$1"; shift ;;
+    esac
+  done
+
+  if [[ ! -d "$target" ]]; then
+    echo "FAIL: Directory not found: $target" >&2
+    exit 2
+  fi
+
+  local abs_target
+  abs_target="$(cd "$target" && pwd)"
+  cd "$abs_target"
+
+  local fail=0
+  local warn=0
+  local lines=()
+  add_line() { lines+=("$1"); echo "$1"; }
+
+  add_line "=== oss-safe-release audit: $(basename "$abs_target") ==="
+
+  # 1. Symlinks
+  local symlinks
+  symlinks=$(find . -maxdepth 8 -not -path './.git/*' -not -path './node_modules/*' -not -path './build/*' -not -path './dist/*' -type l || true)
+  if [[ -n "$symlinks" ]]; then
+    add_line "[FAIL] Symlinks detected inside repository:"
+    add_line "$symlinks"
+    fail=1
+  else
+    add_line "[PASS] No symlinks inside repository"
+  fi
+
+  # 2. Personal / secret regex patterns (redacted output — values are never printed)
+  local files=()
+  while IFS= read -r f; do
+    files+=("$f")
+  done < <(find . -type f \
+    -not -path './.git/*' \
+    -not -path './node_modules/*' \
+    -not -path './build/*' \
+    -not -path './dist/*' \
+    -not -name '.gitleaks.toml' \
+    -not -name 'oss-safe-release' \
+    -not -name 'security_audit.sh' \
+    -not -name 'oss_preflight_audit.sh')
+
+  scan_pattern() {
+    local label="$1"
+    local regex="$2"
+    if (( ${#files[@]} == 0 )); then
+      add_line "[PASS] $label (no files)"
+      return
+    fi
+    local hits
+    hits=$(grep -EnI "$regex" "${files[@]}" 2>/dev/null || true)
+    if [[ -n "$hits" ]]; then
+      add_line "[FAIL] $label matched at (values redacted):"
+      while IFS= read -r loc; do
+        add_line "  - $loc"
+      done < <(echo "$hits" | cut -d: -f1-2 | sort -u)
+      fail=1
+    else
+      add_line "[PASS] $label"
+    fi
+  }
+
+  scan_pattern "Hardcoded macOS/Linux user home path" '(/Users/[A-Za-z0-9._-]+/|/home/[A-Za-z0-9._-]+/)'
+  scan_pattern "Personal email address" '[A-Za-z0-9._%+-]+@(gmail|icloud|me|yahoo|outlook|hotmail)\.[A-Za-z]{2,}'
+  scan_pattern "Private key header" 'BEGIN (RSA |EC |OPENSSH |DSA )?PRIVATE KEY'
+  scan_pattern "Common API key / token prefix" '(sk-[A-Za-z0-9]{16,}|ghp_[A-Za-z0-9]{20,}|gho_[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{30,}|AKIA[0-9A-Z]{16})'
+  scan_pattern "Tailscale CGNAT IP" '\b100\.(6[4-9]|[7-9][0-9]|1[0-1][0-9]|12[0-7])\.[0-9]{1,3}\.[0-9]{1,3}\b'
+
+  # 3. Forbidden files
+  local forbidden
+  forbidden=$(find . -type f -not -path './.git/*' -not -path './node_modules/*' -not -path './build/*' -not -path './dist/*' \( \
+    -name '.env' -o -name '*.log' -o -name '*.sqlite*' -o -name '*.db' -o -name '.DS_Store' -o -name '*.pem' -o -name '*.key' -o -name '*.p12' \
+  \) || true)
+  if [[ -n "$forbidden" ]]; then
+    add_line "[FAIL] Forbidden files detected:"
+    add_line "$forbidden"
+    fail=1
+  else
+    add_line "[PASS] No forbidden files (.env, logs, sqlite, keys, .DS_Store)"
+  fi
+
+  # 4. License & essential OSS docs
+  if [[ -f LICENSE || -f LICENSE.md || -f LICENSE.txt ]]; then
+    add_line "[PASS] LICENSE file present"
+  else
+    add_line "[WARN] LICENSE file missing"
+    warn=1
+  fi
+
+  # 5. Git author noreply email check
+  if [[ -d .git ]]; then
+    local email
+    email=$(git config user.email || true)
+    if [[ "$email" == *"@users.noreply.github.com" ]]; then
+      add_line "[PASS] Git author uses GitHub noreply email"
+    else
+      add_line "[WARN] Git user.email is not a GitHub noreply address"
+      warn=1
+    fi
+  fi
+
+  # 6. Media metadata check
+  if ! run_media_check "$abs_target"; then
+    add_line "[FAIL] Media metadata check failed"
+    fail=1
+  fi
+
+  # 7. External secret scanner integration (Gitleaks / TruffleHog)
+  if command -v gitleaks >/dev/null 2>&1; then
+    if [[ -d .git ]]; then
+      if gitleaks git --redact --no-banner . >/dev/null 2>&1; then
+        add_line "[PASS] Gitleaks full git history scan"
+      else
+        add_line "[FAIL] Gitleaks detected potential secret(s) in git history"
+        fail=1
+      fi
+    fi
+  else
+    add_line "[INFO] gitleaks CLI not installed locally (recommended in GitHub Actions CI)"
+  fi
+
+  if command -v trufflehog >/dev/null 2>&1; then
+    if trufflehog filesystem --no-update --fail . >/dev/null 2>&1; then
+      add_line "[PASS] TruffleHog filesystem scan"
+    else
+      add_line "[FAIL] TruffleHog detected potential secret(s)"
+      fail=1
+    fi
+  else
+    add_line "[INFO] trufflehog CLI not installed locally (optional)"
+  fi
+
+  if [[ -n "$report_file" ]]; then
+    {
+      echo "# OSS Safe Release Audit Report"
+      echo ""
+      echo '```text'
+      printf '%s\n' "${lines[@]}"
+      echo '```'
+    } > "$report_file"
+    echo "Report written to: $report_file"
+  fi
+
+  if (( fail != 0 )) || (( strict == 1 && warn != 0 )); then
+    echo "=== RESULT: FAILED ==="
+    return 1
+  fi
+  echo "=== RESULT: PASSED ==="
+  return 0
+}
+
+run_checklist() {
+  local target="."
+  local output=""
+  while (( $# > 0 )); do
+    case "$1" in
+      --output) output="${2:-}"; shift 2 ;;
+      *) target="$1"; shift ;;
+    esac
+  done
+  local body
+  body=$(cat <<EOF
+# Pre-Release Checklist ($(basename "$(cd "$target" && pwd)"))
+
+- [ ] Copied into a dedicated clean public directory via allowlist (no symlinks followed)
+- [ ] Initialized fresh Git history (no private history carried over)
+- [ ] Git \`user.email\` set to \`<id>+<login>@users.noreply.github.com\`
+- [ ] \`oss-safe-release audit\` passed (0 personal paths, 0 secrets, 0 forbidden files)
+- [ ] Media assets use synthetic dummy data only and EXIF/metadata stripped
+- [ ] Binaries checked with \`oss-safe-release check-binary\`
+- [ ] \`LICENSE\`, \`README.md\`, \`SECURITY.md\`, \`PRIVACY.md\`, \`CONTRIBUTING.md\` reviewed
+- [ ] GitHub Actions CI configured with minimal permissions (\`contents: read\`) + Gitleaks + Dependabot
+- [ ] GitHub Secret Scanning & Push Protection enabled on target repository
+- [ ] Maintainer explicitly approved push and release
+EOF
+)
+  if [[ -n "$output" ]]; then
+    printf '%s\n' "$body" > "$output"
+    echo "Checklist written to: $output"
+  else
+    printf '%s\n' "$body"
+  fi
+}
+
+case "$cmd" in
+  audit) run_audit "$@" ;;
+  check-binary) run_binary_check "$@" ;;
+  check-media) run_media_check "$@" ;;
+  checklist) run_checklist "$@" ;;
+  *)
+    echo "Unknown command: $cmd" >&2
+    usage >&2
+    exit 2
+    ;;
+esac

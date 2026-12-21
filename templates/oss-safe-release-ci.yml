@@ -1,0 +1,32 @@
+# Reusable GitHub Actions template for any repository using oss-safe-release
+name: Pre-Release Privacy & Secret Gate
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+permissions:
+  contents: read
+
+jobs:
+  privacy-gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Run Gitleaks
+        run: |
+          GITLEAKS_VERSION="8.24.3"
+          curl -sSL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" -o /tmp/gitleaks.tar.gz
+          tar -xzf /tmp/gitleaks.tar.gz -C /tmp gitleaks
+          /tmp/gitleaks git --redact --verbose .
+
+      - name: Run oss-safe-release audit
+        run: |
+          curl -sSL https://raw.githubusercontent.com/ryukishirushi-ship-it/oss-safe-release/main/bin/oss-safe-release -o /tmp/oss-safe-release
+          chmod +x /tmp/oss-safe-release
+          /tmp/oss-safe-release audit .
