@@ -38,7 +38,7 @@ Dedicated secret scanners like **Gitleaks**, **TruffleHog**, and **GitHub Secret
 ## Quick Start
 
 ```bash
-git clone https://github.com/ryukishirushi-ship-it/oss-safe-release.git
+git clone https://github.com/ryuki-lab/oss-safe-release.git
 cd oss-safe-release
 
 # Run full pre-release privacy & security audit on any repository

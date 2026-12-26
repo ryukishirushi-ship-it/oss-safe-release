@@ -27,6 +27,6 @@ jobs:
 
       - name: Run oss-safe-release audit
         run: |
-          curl -sSL https://raw.githubusercontent.com/ryukishirushi-ship-it/oss-safe-release/main/bin/oss-safe-release -o /tmp/oss-safe-release
+          curl -sSL https://raw.githubusercontent.com/ryuki-lab/oss-safe-release/main/bin/oss-safe-release -o /tmp/oss-safe-release
           chmod +x /tmp/oss-safe-release
           /tmp/oss-safe-release audit .
